@@ -1,0 +1,92 @@
+import numpy as np
+import nibabel as nib
+import pandas as pd
+from nilearn import datasets
+from nilearn.image import resample_to_img
+import matplotlib.pyplot as plt
+
+print("1. Fetching raw files...")
+# Grab the data
+data = datasets.fetch_development_fmri(n_subjects=1)
+fmri_filepath = data.func[0]
+confounds_filepath = data.confounds[0]
+atlas = datasets.fetch_atlas_harvard_oxford('cort-maxprob-thr25-2mm')
+
+print("2. Loading raw arrays via Nibabel...")
+# Open the NIfTI files and extract the raw multi-dimensional NumPy arrays
+fmri_img = nib.load(fmri_filepath)
+# We have to align the atlas to the fMRI image so their 3D grids match perfectly
+atlas_aligned = resample_to_img(atlas.maps, fmri_img, interpolation='nearest')
+
+fmri_data = fmri_img.get_fdata()      # Shape: (X, Y, Z, Time)
+atlas_data = atlas_aligned.get_fdata() # Shape: (X, Y, Z)
+
+print(f"Raw fMRI array shape: {fmri_data.shape}")
+
+# ---------------------------------------------------------
+# SUBCODE 1 - Reviewed By A_Wenceslaus TS:06/20/26 18:04:06: Manual Signal Extraction (Rebuilding NiftiLabelsMasker)
+# ---------------------------------------------------------
+print("\n3. Manually extracting region signals (The hard way)...")
+unique_regions = np.unique(atlas_data)
+# Drop the 0 label (the background/outside of the brain)
+unique_regions = unique_regions[unique_regions != 0] 
+
+n_timepoints = fmri_data.shape[3]
+n_regions = len(unique_regions)
+
+# Create an empty matrix to hold our time series: (Time, Regions)
+raw_signals = np.zeros((n_timepoints, n_regions))
+
+for i, region_id in enumerate(unique_regions):
+    # Create a 3D boolean mask where True = this specific brain region
+    region_mask = (atlas_data == region_id)
+    
+    # Apply the mask to the 4D fMRI data
+    # fmri_data[region_mask] extracts all voxels in that region across all timepoints
+    # We then take the mean across the voxels (axis=0) to get a single time series
+    raw_signals[:, i] = fmri_data[region_mask].mean(axis=0)
+
+# ---------------------------------------------------------
+# SUBCODE 2  - Reviewed By A_Wenceslaus TS:07/02/26 13:29:10: Manual Noise Filtering via Linear Algebra 
+# ---------------------------------------------------------
+print("4. Manually filtering confounds using OLS Regression...")
+# Load the confounds (movement, heartbeat, etc.)
+confounds_df = pd.read_csv(confounds_filepath, sep='\t')
+# Grab just the first 5 motion parameters for our noise matrix (X)
+X_noise = confounds_df.iloc[:, :5].fillna(0).values 
+
+# Add a column of 1s to the noise matrix for the intercept
+X_noise = np.column_stack((np.ones(n_timepoints), X_noise))
+
+# Calculate the OLS regression weights (beta) for the noise (Searched Domains using other GitHub projects)
+# Formula: beta = (X^T * X)^-1 * X^T * Y (applied formula from TangentSpace - CharlesFrye REFERENCE - https://charlesfrye.github.io/math/2017/08/17/linear-algebra-for-neuroscientists.html)
+X_transpose = X_noise.T
+beta = np.linalg.inv(X_transpose @ X_noise) @ X_transpose @ raw_signals
+
+# Predict the noise in data: predicted_noise = X * beta
+predicted_noise = X_noise @ beta
+
+# Subtract the noise from raw signals to get the clean data
+clean_signals = raw_signals - predicted_noise
+
+# Standardize the clean signals (Z-score: mean=0, std=1)
+clean_signals = (clean_signals - np.mean(clean_signals, axis=0)) / np.std(clean_signals, axis=0)
+
+# ---------------------------------------------------------
+SUBCODE - Reviewed By A_Wenceslaus 7/13 TS:07/02/26 17:22:58: Manual Connectivity Matrix 
+# ---------------------------------------------------------
+print("5. Calculating the correlation matrix from scratch...")
+# Pearson correlation formula done in pure NumPy
+# np.corrcoef calculates (Covariance of X and Y) / (Std of X * Std of Y)
+# We transpose so regions are rows and timepoints are columns
+correlation_matrix = np.corrcoef(clean_signals.T)
+np.fill_diagonal(correlation_matrix, 0)
+
+print("\n6. Rendering final output...")
+plt.figure(figsize=(8, 8))
+plt.imshow(correlation_matrix, cmap='coolwarm', vmin=-0.75, vmax=0.75)
+plt.colorbar(label='Pearson Correlation')
+plt.title('Manually Calculated Connectivity Matrix')
+plt.xlabel('Region ID')
+plt.ylabel('Region ID')
+plt.show()
