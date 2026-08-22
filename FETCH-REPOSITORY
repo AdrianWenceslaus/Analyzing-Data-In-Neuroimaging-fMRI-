@@ -1,0 +1,3 @@
+# Fetched Data from NilearnBrain Data
+("Raw fMRI file is located at:https://nilearn.github.io/dev/modules/generated/nilearn.datasets.fetch_icbm152_2009.html")
+print(data.func[nilearn.datasets.fetch_icbm152_2009])
